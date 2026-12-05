@@ -1,0 +1,495 @@
+rules_version = '2';
+
+/*
+ * Firestore Security Rules for SSC Batch 2K25.
+ *
+ * These rules are the ONLY gatekeeper: the site has no server-side admin key. Everything a person may read or write is
+ * decided here. The contract (fields, limits, who may do what) is documented in docs/DATA-MODEL.md and the staff
+ * permission table mirrors PERMS in src/lib/roles.ts. Change them together.
+ *
+ * Text limits: the forms enforce the exact limits (src/lib/validators.ts). Here the upper bounds are three times as
+ * generous, because Bengali characters take up to three bytes and the rules must never reject an honest student because of
+ * how a length is counted. The rules' job is to stop abuse (huge or malformed documents), not to repeat form validation.
+ */
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ------------------------------------------------------------------
+    // Identity, roles and membership
+    // ------------------------------------------------------------------
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(id) {
+      return signedIn() && request.auth.uid == id;
+    }
+
+    function roleDocPath() {
+      return /databases/$(database)/documents/roles/$(request.auth.uid);
+    }
+
+    // A role set as a custom claim (optional; the app itself uses the roles collection).
+    function claimRole() {
+      return request.auth.token.get('role', '');
+    }
+
+    // The role stored in roles/{uid}. Created by hand in the Firebase Console for the first super admin.
+    function docRole() {
+      return exists(roleDocPath()) ? get(roleDocPath()).data.get('role', '') : '';
+    }
+
+    function hasRole(allowed) {
+      return signedIn() && (claimRole() in allowed || docRole() in allowed);
+    }
+
+    // One helper per admin area, copied from PERMS in src/lib/roles.ts.
+    function canMembers()  { return hasRole(['superAdmin', 'admin', 'moderator']); }
+    function canRoles()    { return hasRole(['superAdmin']); }
+    function canGallery()  { return hasRole(['superAdmin', 'admin', 'moderator', 'galleryManager']); }
+    function canBlog()     { return hasRole(['superAdmin', 'admin', 'editor']); }
+    function canNotices()  { return hasRole(['superAdmin', 'admin', 'editor']); }
+    function canEvents()   { return hasRole(['superAdmin', 'admin']); }
+    function canMessages() { return hasRole(['superAdmin', 'admin', 'moderator']); }
+    function canSettings() { return hasRole(['superAdmin', 'admin']); }
+    function canAudit()    { return hasRole(['superAdmin', 'admin']); }
+    function isStaffAny()  { return hasRole(['superAdmin', 'admin', 'moderator', 'editor', 'galleryManager']); }
+
+    function userPath(id) {
+      return /databases/$(database)/documents/users/$(id);
+    }
+
+    // The status of the signed-in person's account record ('' when there is none).
+    function accountStatus() {
+      return (signedIn() && exists(userPath(request.auth.uid))) ? get(userPath(request.auth.uid)).data.get('status', '') : '';
+    }
+
+    // A member is a student an admin has approved.
+    function isMember()    { return accountStatus() == 'verified'; }
+    function isSuspended() { return accountStatus() == 'suspended'; }
+
+    // ------------------------------------------------------------------
+    // Small building blocks
+    // ------------------------------------------------------------------
+
+    function keysOnly(allowed)   { return request.resource.data.keys().hasOnly(allowed); }
+    function keysAll(required)   { return request.resource.data.keys().hasAll(required); }
+    function changedOnly(allowed) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(allowed); }
+    function changedKey(key)     { return request.resource.data.diff(resource.data).affectedKeys().hasAny([key]); }
+
+    function text(v, lo, hi) {
+      return v is string && v.size() >= lo && v.size() <= hi;
+    }
+
+    // true when key k is absent, or present and a short enough string
+    function optText(d, k, hi) {
+      return !(k in d) || text(d[k], 0, hi);
+    }
+
+    // Photos are hosted on ImgBB; nothing else is accepted as an image URL.
+    function imageUrl(v) {
+      return v is string && v.size() <= 300 && v.matches('https://i[.]ibb[.]co([.]com)?/.+');
+    }
+
+    function isTimestampOrNull(v) {
+      return v == null || v is timestamp;
+    }
+
+    // ------------------------------------------------------------------
+    // users/{uid}: the private account record (email + approval status)
+    // ------------------------------------------------------------------
+    match /users/{id} {
+      allow get: if isOwner(id) || canMembers();
+      allow list: if canMembers();
+
+      // A new account always starts as "pending". Only an admin can change the status afterwards.
+      allow create: if isOwner(id)
+        && keysOnly(['email', 'status', 'createdAt'])
+        && keysAll(['email', 'status', 'createdAt'])
+        && request.resource.data.status == 'pending'
+        && request.resource.data.email is string
+        && request.resource.data.email.lower() == request.auth.token.get('email', '').lower()
+        && request.resource.data.createdAt == request.time;
+
+      allow update: if canMembers()
+        && changedOnly(['status', 'statusBy', 'statusAt', 'statusNote'])
+        && request.resource.data.status in ['pending', 'verified', 'rejected', 'suspended']
+        && request.resource.data.get('statusBy', request.auth.uid) == request.auth.uid
+        && request.resource.data.get('statusAt', request.time) == request.time
+        && text(request.resource.data.get('statusNote', ''), 0, 600);
+
+      allow delete: if canMembers();
+    }
+
+    // ------------------------------------------------------------------
+    // publicProfiles/{uid}: what the student shows to others
+    // ------------------------------------------------------------------
+    function validProfile(d) {
+      return text(d.name, 2, 240)
+        && d.roll is string && (d.roll == '' || d.roll.matches('[0-9]{1,8}'))
+        && text(d.school, 1, 360)
+        && text(d.district, 1, 180)
+        && d.group in ['বিজ্ঞান', 'ব্যবসায় শিক্ষা', 'মানবিক']
+        && d.passingYear is int && d.passingYear >= 2000 && d.passingYear <= 2100
+        && text(d.bio, 0, 1500)
+        && text(d.college, 0, 360)
+        && d.facebook is string && d.facebook.size() <= 400
+        && (d.facebook == '' || d.facebook.matches('https://((www|m|web)[.])?(facebook|fb)[.]com/.+'))
+        && d.photoUrl is string && (d.photoUrl == '' || imageUrl(d.photoUrl))
+        && d.visibility in ['private', 'members', 'public']
+        && d.verified is bool;
+    }
+
+    match /publicProfiles/{id} {
+      // Order matters: the owner and staff are checked first, so reading a profile that does not exist yet answers "not found"
+      // instead of "denied". The public branch is only reached for documents that exist.
+      allow get, list: if isOwner(id)
+        || canMembers()
+        || (resource != null && resource.data.verified == true && resource.data.visibility == 'public')
+        || (resource != null && resource.data.verified == true && resource.data.visibility == 'members' && isMember());
+
+      // The student creates their own profile, never verified.
+      allow create: if isOwner(id)
+        && keysOnly(['name', 'roll', 'school', 'district', 'group', 'passingYear', 'bio', 'college', 'facebook', 'photoUrl', 'visibility', 'verified', 'createdAt', 'updatedAt'])
+        && keysAll(['name', 'roll', 'school', 'district', 'group', 'passingYear', 'bio', 'college', 'facebook', 'photoUrl', 'visibility', 'verified', 'createdAt', 'updatedAt'])
+        && validProfile(request.resource.data)
+        && request.resource.data.verified == false
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      allow update:
+        // the owner edits their own details (never "verified"), unless suspended
+        if (isOwner(id) && !isSuspended()
+            && changedOnly(['name', 'roll', 'school', 'district', 'group', 'passingYear', 'bio', 'college', 'facebook', 'photoUrl', 'visibility', 'updatedAt'])
+            && validProfile(request.resource.data)
+            && request.resource.data.updatedAt == request.time)
+        // staff approve, fix a name, or remove an unsuitable photo or bio
+        || (canMembers()
+            && changedOnly(['verified', 'name', 'bio', 'photoUrl', 'updatedAt'])
+            && validProfile(request.resource.data)
+            && request.resource.data.updatedAt == request.time);
+
+      allow delete: if canMembers();
+    }
+
+    // ------------------------------------------------------------------
+    // roles/{uid}: staff roles. Only a super admin may write them.
+    // ------------------------------------------------------------------
+    match /roles/{id} {
+      allow get: if isOwner(id) || canRoles();
+      allow list: if canRoles();
+
+      allow create, update: if canRoles()
+        && keysOnly(['role', 'email', 'name', 'updatedAt', 'updatedBy'])
+        && keysAll(['role', 'updatedAt', 'updatedBy'])
+        && request.resource.data.role in ['superAdmin', 'admin', 'moderator', 'editor', 'galleryManager']
+        && optText(request.resource.data, 'email', 254)
+        && optText(request.resource.data, 'name', 240)
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.updatedBy == request.auth.uid;
+
+      allow delete: if canRoles();
+    }
+
+    // ------------------------------------------------------------------
+    // galleryPhotos/{id}
+    // ------------------------------------------------------------------
+    function validPhoto(d) {
+      return imageUrl(d.url)
+        && imageUrl(d.thumb)
+        && d.w is int && d.w >= 1 && d.w <= 10000
+        && d.h is int && d.h >= 1 && d.h <= 10000
+        && text(d.caption, 0, 600)
+        && text(d.credit, 0, 240)
+        && d.category in ['SSC স্মৃতি', 'স্কুলজীবন', 'বন্ধুরা', 'ব্যাচ ইভেন্ট', 'রিইউনিয়ন', 'অন্যান্য']
+        && text(d.ownerName, 0, 240);
+    }
+
+    match /galleryPhotos/{id} {
+      // Anyone sees approved photos; a member also sees their own; gallery staff see all.
+      allow get, list: if (resource != null && resource.data.status == 'approved')
+        || (signedIn() && resource != null && resource.data.ownerId == request.auth.uid)
+        || canGallery();
+
+      // Members upload as "pending"; gallery staff may publish directly. Nobody can upload for somebody else.
+      allow create: if signedIn()
+        && keysOnly(['url', 'thumb', 'w', 'h', 'caption', 'credit', 'category', 'ownerId', 'ownerName', 'status', 'createdAt'])
+        && keysAll(['url', 'thumb', 'w', 'h', 'caption', 'credit', 'category', 'ownerId', 'ownerName', 'status', 'createdAt'])
+        && validPhoto(request.resource.data)
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && ((isMember() && request.resource.data.status == 'pending')
+            || (canGallery() && request.resource.data.status in ['pending', 'approved']));
+
+      allow update:
+        // staff moderate and tidy captions
+        if (canGallery()
+            && changedOnly(['status', 'caption', 'credit', 'category', 'reviewedBy', 'reviewedAt'])
+            && request.resource.data.status in ['pending', 'approved', 'rejected']
+            && text(request.resource.data.caption, 0, 600)
+            && text(request.resource.data.credit, 0, 240)
+            && request.resource.data.category in ['SSC স্মৃতি', 'স্কুলজীবন', 'বন্ধুরা', 'ব্যাচ ইভেন্ট', 'রিইউনিয়ন', 'অন্যান্য']
+            && request.resource.data.get('reviewedBy', request.auth.uid) == request.auth.uid
+            && request.resource.data.get('reviewedAt', request.time) == request.time)
+        // the owner may fix the text of a photo that is still waiting for review
+        || (signedIn() && resource.data.ownerId == request.auth.uid && resource.data.status == 'pending'
+            && changedOnly(['caption', 'credit', 'category'])
+            && text(request.resource.data.caption, 0, 600)
+            && text(request.resource.data.credit, 0, 240)
+            && request.resource.data.category in ['SSC স্মৃতি', 'স্কুলজীবন', 'বন্ধুরা', 'ব্যাচ ইভেন্ট', 'রিইউনিয়ন', 'অন্যান্য']);
+
+      allow delete: if (signedIn() && resource.data.ownerId == request.auth.uid) || canGallery();
+    }
+
+    // ------------------------------------------------------------------
+    // blogPosts/{id}
+    // ------------------------------------------------------------------
+    function validPost(d) {
+      return text(d.title, 3, 420)
+        && text(d.body, 20, 60000)
+        && text(d.excerpt, 0, 540)
+        && text(d.authorName, 0, 240)
+        && optText(d, 'reviewNote', 600);
+    }
+
+    function profileName() {
+      let p = /databases/$(database)/documents/publicProfiles/$(request.auth.uid);
+      return exists(p) ? get(p).data.get('name', '') : '';
+    }
+
+    match /blogPosts/{id} {
+      allow get, list: if (resource != null && resource.data.status == 'published')
+        || (signedIn() && resource != null && resource.data.authorId == request.auth.uid)
+        || canBlog();
+
+      // Members write drafts or send them for review under their own name; blog staff may publish directly.
+      allow create: if signedIn()
+        && keysOnly(['title', 'body', 'excerpt', 'authorId', 'authorName', 'status', 'createdAt', 'updatedAt', 'publishedAt'])
+        && keysAll(['title', 'body', 'excerpt', 'authorId', 'authorName', 'status', 'createdAt', 'updatedAt'])
+        && validPost(request.resource.data)
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && ((isMember()
+             && request.resource.data.status in ['draft', 'pending']
+             && !('publishedAt' in request.resource.data)
+             && request.resource.data.authorName == profileName())
+            || (canBlog()
+             && request.resource.data.status in ['draft', 'pending', 'published']
+             && (request.resource.data.status != 'published' || request.resource.data.get('publishedAt', null) == request.time)));
+
+      allow update:
+        // the author edits an unpublished post and can only send it to "draft" or "pending"
+        if (signedIn() && resource.data.authorId == request.auth.uid
+            && resource.data.status in ['draft', 'pending', 'rejected']
+            && changedOnly(['title', 'body', 'excerpt', 'status', 'updatedAt'])
+            && request.resource.data.status in ['draft', 'pending']
+            && validPost(request.resource.data)
+            && request.resource.data.updatedAt == request.time)
+        // blog staff review, edit, publish or reject
+        || (canBlog()
+            && changedOnly(['title', 'body', 'excerpt', 'status', 'updatedAt', 'publishedAt', 'reviewNote'])
+            && request.resource.data.status in ['draft', 'pending', 'published', 'rejected']
+            && validPost(request.resource.data)
+            && request.resource.data.updatedAt == request.time
+            && (!changedKey('publishedAt') || request.resource.data.publishedAt == request.time));
+
+      allow delete: if (signedIn() && resource.data.authorId == request.auth.uid && resource.data.status != 'published')
+        || canBlog();
+    }
+
+    // ------------------------------------------------------------------
+    // announcements/{id}: notices (public to read)
+    // ------------------------------------------------------------------
+    function validNotice(d) {
+      return text(d.title, 3, 420)
+        && text(d.body, 0, 9000)
+        && d.pinned is bool
+        && isTimestampOrNull(d.get('expiresAt', null));
+    }
+
+    match /announcements/{id} {
+      allow read: if true;
+
+      allow create: if canNotices()
+        && keysOnly(['title', 'body', 'pinned', 'publishedAt', 'expiresAt', 'createdBy', 'updatedAt'])
+        && keysAll(['title', 'body', 'pinned', 'publishedAt', 'createdBy', 'updatedAt'])
+        && validNotice(request.resource.data)
+        && request.resource.data.publishedAt == request.time
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.updatedAt == request.time;
+
+      allow update: if canNotices()
+        && changedOnly(['title', 'body', 'pinned', 'expiresAt', 'updatedAt'])
+        && validNotice(request.resource.data)
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if canNotices();
+    }
+
+    // ------------------------------------------------------------------
+    // events/{id} and eventRegistrations/{eventId_uid}
+    // ------------------------------------------------------------------
+    function validEvent(d) {
+      return text(d.title, 3, 360)
+        && text(d.description, 0, 6000)
+        && text(d.venue, 0, 480)
+        && d.startsAt is timestamp
+        && d.capacity is int && d.capacity >= 0 && d.capacity <= 10000
+        && d.registeredCount is int && d.registeredCount >= 0;
+    }
+
+    function registrationPath(eventId) {
+      return /databases/$(database)/documents/eventRegistrations/$(eventId + '_' + request.auth.uid);
+    }
+
+    function eventPath(eventId) {
+      return /databases/$(database)/documents/events/$(eventId);
+    }
+
+    // The registration document is created in the same batch as the event's counter goes up by one ...
+    function joining(eventId) {
+      return !exists(registrationPath(eventId)) && existsAfter(registrationPath(eventId));
+    }
+
+    // ... and deleted in the same batch as the counter goes down by one.
+    function leaving(eventId) {
+      return exists(registrationPath(eventId)) && !existsAfter(registrationPath(eventId));
+    }
+
+    match /events/{id} {
+      allow read: if true;
+
+      allow create: if canEvents()
+        && keysOnly(['title', 'description', 'venue', 'startsAt', 'capacity', 'registeredCount', 'createdAt', 'createdBy', 'updatedAt'])
+        && keysAll(['title', 'description', 'venue', 'startsAt', 'capacity', 'registeredCount', 'createdAt', 'createdBy', 'updatedAt'])
+        && validEvent(request.resource.data)
+        && request.resource.data.registeredCount == 0
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.updatedAt == request.time;
+
+      allow update:
+        // admins edit the event, and may correct the counter (for example after removing an attendee)
+        if (canEvents()
+            && changedOnly(['title', 'description', 'venue', 'startsAt', 'capacity', 'registeredCount', 'updatedAt'])
+            && validEvent(request.resource.data)
+            && request.resource.data.updatedAt == request.time)
+        // a verified member changes ONLY the counter, by exactly one, together with their own registration
+        || (isMember()
+            && changedOnly(['registeredCount'])
+            && request.resource.data.registeredCount is int
+            && ((joining(id)
+                 && request.resource.data.registeredCount == resource.data.registeredCount + 1
+                 && (resource.data.capacity == 0 || request.resource.data.registeredCount <= resource.data.capacity)
+                 && resource.data.startsAt > request.time)
+                || (leaving(id)
+                 && request.resource.data.registeredCount == resource.data.registeredCount - 1
+                 && request.resource.data.registeredCount >= 0)));
+
+      allow delete: if canEvents();
+    }
+
+    match /eventRegistrations/{regId} {
+      // Existence of one's own registration can be checked by document id even before it exists.
+      allow get: if (signedIn() && regId.matches('.+_' + request.auth.uid)) || canEvents();
+      allow list: if (signedIn() && resource.data.uid == request.auth.uid) || canEvents();
+
+      allow create: if isMember()
+        && keysOnly(['eventId', 'uid', 'name', 'createdAt'])
+        && keysAll(['eventId', 'uid', 'name', 'createdAt'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.eventId is string
+        && regId == request.resource.data.eventId + '_' + request.auth.uid
+        && text(request.resource.data.name, 1, 240)
+        && request.resource.data.createdAt == request.time
+        && existsAfter(eventPath(request.resource.data.eventId))
+        && getAfter(eventPath(request.resource.data.eventId)).data.registeredCount == get(eventPath(request.resource.data.eventId)).data.registeredCount + 1;
+
+      allow delete: if (signedIn() && resource.data.uid == request.auth.uid
+            && existsAfter(eventPath(resource.data.eventId))
+            && getAfter(eventPath(resource.data.eventId)).data.registeredCount == get(eventPath(resource.data.eventId)).data.registeredCount - 1)
+        || canEvents();
+    }
+
+    // ------------------------------------------------------------------
+    // supportMessages/{id}: the contact form. Anyone may send; only staff read.
+    // ------------------------------------------------------------------
+    match /supportMessages/{id} {
+      allow create: if keysOnly(['name', 'email', 'subject', 'message', 'status', 'createdAt', 'uid'])
+        && keysAll(['name', 'email', 'subject', 'message', 'status', 'createdAt'])
+        && text(request.resource.data.name, 2, 240)
+        && text(request.resource.data.email, 3, 254)
+        && request.resource.data.email.matches('[^@ ]+@[^@ ]+[.][^@ ]{2,}')
+        && text(request.resource.data.subject, 3, 360)
+        && text(request.resource.data.message, 10, 6000)
+        && request.resource.data.status == 'new'
+        && request.resource.data.createdAt == request.time
+        && (!('uid' in request.resource.data) || (signedIn() && request.resource.data.uid == request.auth.uid));
+
+      allow get, list: if canMessages();
+
+      allow update: if canMessages()
+        && changedOnly(['status', 'resolvedBy', 'resolvedAt'])
+        && request.resource.data.status in ['new', 'resolved']
+        && request.resource.data.get('resolvedBy', request.auth.uid) == request.auth.uid
+        && request.resource.data.get('resolvedAt', request.time) == request.time;
+
+      allow delete: if canMessages();
+    }
+
+    // ------------------------------------------------------------------
+    // adminAuditLogs/{id}: an append-only trail of staff actions
+    // ------------------------------------------------------------------
+    match /adminAuditLogs/{id} {
+      allow create: if isStaffAny()
+        && keysOnly(['adminId', 'adminName', 'action', 'target', 'at'])
+        && keysAll(['adminId', 'adminName', 'action', 'target', 'at'])
+        && request.resource.data.adminId == request.auth.uid
+        && text(request.resource.data.adminName, 0, 240)
+        && text(request.resource.data.action, 1, 180)
+        && text(request.resource.data.target, 0, 600)
+        && request.resource.data.at == request.time;
+
+      allow get, list: if canAudit();
+      allow update, delete: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // siteSettings/{home|contact|stats}: public to read, admins write
+    // ------------------------------------------------------------------
+    match /siteSettings/{id} {
+      allow read: if true;
+
+      allow create, update: if (id == 'home' && canSettings()
+            && keysOnly(['heroTitle', 'heroText', 'updatedAt'])
+            && optText(request.resource.data, 'heroTitle', 360)
+            && optText(request.resource.data, 'heroText', 1800)
+            && request.resource.data.updatedAt == request.time)
+        || (id == 'contact' && canSettings()
+            && keysOnly(['email', 'phone', 'address', 'facebook', 'hours', 'updatedAt'])
+            && optText(request.resource.data, 'email', 600)
+            && optText(request.resource.data, 'phone', 600)
+            && optText(request.resource.data, 'address', 600)
+            && optText(request.resource.data, 'facebook', 600)
+            && optText(request.resource.data, 'hours', 600)
+            && request.resource.data.updatedAt == request.time)
+        // the member count shown on the home page; whoever approves members keeps it fresh
+        || (id == 'stats' && (canMembers() || canSettings())
+            && keysOnly(['members', 'updatedAt'])
+            && keysAll(['members', 'updatedAt'])
+            && request.resource.data.members is int && request.resource.data.members >= 0
+            && request.resource.data.updatedAt == request.time);
+
+      allow delete: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // Everything else is closed.
+    // ------------------------------------------------------------------
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

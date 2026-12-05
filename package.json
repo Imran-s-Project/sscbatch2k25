@@ -1,0 +1,43 @@
+{
+  "name": "ssc-batch-2k25",
+  "version": "2.0.0",
+  "private": true,
+  "description": "SSC Batch 2K25 — student community platform (Next.js + Firebase)",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:rules": "npx firebase-tools emulators:exec --only firestore --project ssc-rules-test \"vitest run --config vitest.rules.config.ts\"",
+    "test:smoke": "node tests/smoke.mjs",
+    "deploy:rules": "npx firebase-tools deploy --only firestore --project ssc-batch2k25",
+    "verify": "npm run typecheck && npm run lint && npm test && npm run test:smoke"
+  },
+  "dependencies": {
+    "@fontsource-variable/anek-bangla": "^5.3.0",
+    "firebase": "^11.10.0",
+    "jose": "^6.2.0",
+    "lucide-react": "^1.84.0",
+    "next": "^15.5.29",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@eslint/eslintrc": "^3.0.0",
+    "@firebase/rules-unit-testing": "^4.0.0",
+    "@tailwindcss/postcss": "^4.3.5",
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "eslint": "^9.39.5",
+    "eslint-config-next": "^15.5.29",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.7"
+  },
+  "engines": {
+    "node": ">=20.11"
+  }
+}

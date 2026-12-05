@@ -1,0 +1,21 @@
+# dependencies and build output
+node_modules
+.next
+*.tsbuildinfo
+next-env.d.ts
+coverage
+.vercel
+
+# secrets: never commit or zip these (only .env.example, which holds placeholders)
+.env
+.env.*
+!.env.example
+*-service-account*.json
+serviceAccount*.json
+*.pem
+
+# Firebase tool logs and caches
+.firebase
+firebase-debug.log*
+firestore-debug.log
+ui-debug.log
